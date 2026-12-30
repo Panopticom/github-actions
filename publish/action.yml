@@ -1,0 +1,94 @@
+# Publishes a game's builds to its transmot channel, from any GitHub Actions workflow: `transmot push`, with
+# the tag's message as the release's notes. For Godot projects there's ../godot-publish/action.yml, which exports them too.
+#
+#   - uses: Panopticom/github-actions/publish@<tag>
+#     with:
+#       version: ${{ github.ref_name }}
+#       builds: |
+#         windows-x86_64=build/windows
+#         linux-x86_64=build/linux
+#       url: https://updates.example.com/my-game
+#       key: ${{ secrets.RELEASE_KEY }}
+#
+# The game's transmot.toml says what to launch and where it goes
+# (https://github.com/Panopticom/games-underground/blob/main/docs/publishing.md).
+# The runner needs transmot on its PATH: ../transmot/action.yml puts it there.
+name: Publish to games-underground
+description: Publish a game's builds to its transmot channel, for the games-underground launcher
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  version:
+    description: "The version players see, e.g. from the tag (a leading v is left out)"
+    required: true
+  builds:
+    description: "One `<platform>=<folder>` line for each platform in transmot.toml (windows-x86_64, linux-x86_64, macos-universal, ...)"
+    required: true
+  config:
+    description: The game's transmot.toml
+    required: false
+    default: transmot.toml
+  target:
+    description: "Publish there instead of to the target in transmot.toml: a folder or s3://<bucket>/<prefix>"
+    required: false
+  branch:
+    description: "Publish to this branch (e.g. `beta`) instead of stable"
+    required: false
+  build:
+    description: "The build number, for programs that update themselves and have to know it. Has to be higher than any before. Default: the next one."
+    required: false
+  notes:
+    description: "The release's notes. Default: the message of the annotated tag the workflow runs for (`git tag -a v1.2.0 -m ...`)."
+    required: false
+  key:
+    description: The channel's release key (contents of release.key). Use a secret. Or set key-file.
+    required: false
+  key-file:
+    description: Path of the release key, instead of `key` (e.g. on a self-hosted runner)
+    required: false
+  url:
+    description: "The channel's public address, for the launcher-link output"
+    required: false
+
+outputs:
+  launcher-link:
+    description: "A web link that opens the game in players' launchers, e.g. for the Discord action (needs `url`)"
+    value: ${{ steps.publish.outputs.launcher-link }}
+
+runs:
+  using: composite
+  steps:
+    # Self-hosted runners may lack tools these steps use (NixOS's runner has no awk, sed...): with nix, take
+    # them from this action's flake.
+    - shell: bash
+      run: |
+        missing=''
+        for t in awk sed xargs; do command -v "$t" >/dev/null || missing+=" $t"; done
+        if [ -n "$missing" ] && command -v nix >/dev/null; then
+          echo "Getting$missing from nix"
+          out=$(nix build --no-link --print-out-paths "path:$(cd "$GITHUB_ACTION_PATH/.." && pwd)#ci-tools")
+          echo "$out/bin" >> "$GITHUB_PATH"
+        fi
+
+    - id: publish
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        BUILDS: ${{ inputs.builds }}
+        TM_CONFIG: ${{ inputs.config }}
+        TM_TARGET: ${{ inputs.target }}
+        TM_BRANCH: ${{ inputs.branch }}
+        TM_BUILD: ${{ inputs.build }}
+        TM_NOTES: ${{ inputs.notes }}
+        TM_KEY: ${{ inputs.key }}
+        TM_KEY_FILE: ${{ inputs.key-file }}
+        TM_URL: ${{ inputs.url }}
+      run: |
+        builds=()
+        while IFS= read -r line; do
+          line=$(echo "$line" | xargs)
+          [ -z "$line" ] || builds+=("$line")
+        done <<< "$BUILDS"
+        TM_VERSION=${VERSION#v} bash "$GITHUB_ACTION_PATH/../scripts/transmot-push.sh" "${builds[@]}"

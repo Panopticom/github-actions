@@ -1,0 +1,32 @@
+# Puts the transmot program on the PATH, for this repository's publishing actions:
+#
+#   - uses: Panopticom/github-actions/transmot@<tag>
+#     with:
+#       url: https://updates.example.com/transmot
+#       manifest: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+#
+# The manifest's hash names one version of the program, and every file of it by its own hash. So whoever
+# serves the address can't put another program in its place, which would get the release key. The launcher
+# writes the hash into the workflows it makes, after checking the channel's signatures.
+name: Get transmot
+description: Put one exact version of the transmot program on the PATH
+branding:
+  icon: download-cloud
+  color: blue
+
+inputs:
+  url:
+    description: The address of the channel it comes from
+    required: true
+  manifest:
+    description: "The SHA-256 of the version's manifest for linux-x86_64: what the channel's branch document gives for it"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOL_URL: ${{ inputs.url }}
+        TOOL_MANIFEST: ${{ inputs.manifest }}
+      run: bash "$GITHUB_ACTION_PATH/get.sh"

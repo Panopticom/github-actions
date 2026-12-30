@@ -1,0 +1,113 @@
+name: Announce a release on Discord
+description: >-
+  Posts a release announcement to a Discord channel through a webhook: the version, the release's
+  notes (by default the annotated tag's message, like the launcher shows), a changelog link and
+  download links.
+author: Panopticom
+branding:
+  icon: message-circle
+  color: blue
+
+# Usage, after the publish step (see
+# https://github.com/Panopticom/games-underground/blob/main/docs/ci/publish-game.yml):
+#
+#   - uses: Panopticom/github-actions/discord-release-announcement@<tag>
+#     with:
+#       webhook: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+#       name: Rocket Lance
+#       version: ${{ steps.publish.outputs.version }}
+#       launcher-link: ${{ steps.publish.outputs.launcher-link }}
+#       changelog-url: https://example.com/rocket-lance/changelog
+#
+# Each repository picks its channel by its own webhook secret (Discord: channel settings >
+# Integrations > Webhooks > New Webhook > Copy Webhook URL). Keep the URL in a secret: anyone who
+# has it can post to the channel.
+
+inputs:
+  webhook:
+    description: The channel's webhook URL. Use a secret. If empty, the step only warns and posts nothing.
+    required: true
+  name:
+    description: "What was released, e.g. the game's name. Default: the repository's name."
+    required: false
+  version:
+    description: "The version. Default: the tag, without its leading v."
+    required: false
+  title:
+    description: "The message's title. Default: `<name> <version> is out`."
+    required: false
+  url:
+    description: "Where the title links to. Default: launcher-link if set, else the tag on GitHub."
+    required: false
+  message:
+    description: "Text shown above the notes, e.g. how players get the update. Default: none."
+    required: false
+  notes:
+    description: "The release's notes. Default: the message of the annotated tag the workflow runs for."
+    required: false
+  changelog-url:
+    description: A link to the full change log, shown under the notes.
+    required: false
+  launcher-link:
+    description: "A link that opens the game in players' launchers: the Godot or publish action's `launcher-link` output. Shown as \"Open in launcher\"."
+    required: false
+  links:
+    description: "Extra links, one `<label>|<url>` per line, e.g. `Windows|https://.../MyGame.exe`. Shown side by side."
+    required: false
+  mention-role:
+    description: "The id of a role to ping with the post (Discord: right-click the role > Copy Role ID). Nobody else is pinged."
+    required: false
+  color:
+    description: The embed's color, as a decimal number (e.g. 5209343 for blue).
+    required: false
+    default: "5209343"
+  username:
+    description: Post as this name instead of the webhook's own.
+    required: false
+  avatar-url:
+    description: Post with this picture instead of the webhook's own.
+    required: false
+  show-commit:
+    description: Add the commit's short hash.
+    required: false
+    default: "true"
+  fail-on-error:
+    description: Fail the run if Discord refuses the post. By default it only warns, since the release is already out.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # Self-hosted runners may lack tools notify.sh uses (NixOS's runner has no awk, sed...): with
+    # nix, take them from this action's flake.
+    - shell: bash
+      run: |
+        missing=''
+        for t in awk sed jq curl; do command -v "$t" >/dev/null || missing+=" $t"; done
+        if [ -n "$missing" ] && command -v nix >/dev/null; then
+          echo "Getting$missing from nix"
+          out=$(nix build --no-link --print-out-paths "path:$(cd "$GITHUB_ACTION_PATH/.." && pwd)#ci-tools")
+          echo "$out/bin" >> "$GITHUB_PATH"
+        fi
+    - shell: bash
+      env:
+        GU_WEBHOOK: ${{ inputs.webhook }}
+        GU_NAME: ${{ inputs.name }}
+        GU_VERSION: ${{ inputs.version }}
+        GU_TITLE: ${{ inputs.title }}
+        GU_URL: ${{ inputs.url }}
+        GU_MESSAGE: ${{ inputs.message }}
+        GU_NOTES: ${{ inputs.notes }}
+        GU_CHANGELOG_URL: ${{ inputs.changelog-url }}
+        GU_LINKS: ${{ inputs.links }}
+        GU_LAUNCHER_LINK: ${{ inputs.launcher-link }}
+        GU_MENTION_ROLE: ${{ inputs.mention-role }}
+        GU_COLOR: ${{ inputs.color }}
+        GU_USERNAME: ${{ inputs.username }}
+        GU_AVATAR_URL: ${{ inputs.avatar-url }}
+        GU_SHOW_COMMIT: ${{ inputs.show-commit }}
+        GU_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        GU_SENDER: ${{ github.event.sender.login }}
+        GU_SENDER_URL: ${{ github.event.sender.html_url }}
+      run: bash "$GITHUB_ACTION_PATH/notify.sh"

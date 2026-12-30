@@ -1,0 +1,52 @@
+# Tells a Discord channel about every push, with each commit's message. As a workflow of its own:
+#
+#   name: Notify Discord On Push
+#   on:
+#     push:
+#       branches: ["**"] # not tags: those are releases, which ../discord-release-announcement announces
+#   permissions: {}
+#   jobs:
+#     notify:
+#       runs-on: [self-hosted, nixos]
+#       timeout-minutes: 5
+#       steps:
+#         - uses: Panopticom/github-actions/discord-notification@<tag>
+#           with:
+#             webhook: ${{ secrets.DISCORD_WEBHOOK }}
+#
+# It reads the push from GitHub's event, so it needs no checkout. For several channels, use the step
+# once for each.
+name: Tell Discord about a push
+description: Posts the commits of a push to a Discord channel through a webhook
+author: Panopticom
+branding:
+  icon: message-circle
+  color: blue
+
+inputs:
+  webhook:
+    description: The channel's webhook URL. Use a secret. If empty, the step only warns and posts nothing.
+    required: true
+  max-commits:
+    description: "How many commits to show, the latest ones: 1 to 10"
+    required: false
+    default: "5"
+
+runs:
+  using: composite
+  steps:
+    # Self-hosted runners may lack tools notify.sh uses: with nix, take them from this repository's flake.
+    - shell: bash
+      run: |
+        missing=''
+        for t in jq curl; do command -v "$t" >/dev/null || missing+=" $t"; done
+        if [ -n "$missing" ] && command -v nix >/dev/null; then
+          echo "Getting$missing from nix"
+          out=$(nix build --no-link --print-out-paths "path:$(cd "$GITHUB_ACTION_PATH/.." && pwd)#ci-tools")
+          echo "$out/bin" >> "$GITHUB_PATH"
+        fi
+    - shell: bash
+      env:
+        DISCORD_WEBHOOK: ${{ inputs.webhook }}
+        MAX_COMMITS: ${{ inputs.max-commits }}
+      run: bash "$GITHUB_ACTION_PATH/notify.sh"

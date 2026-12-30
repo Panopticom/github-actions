@@ -1,0 +1,239 @@
+name: Publish a Godot game to games-underground
+description: >-
+  Exports a Godot 4 project (GDScript or C#) for each platform, stamps the version from the tag
+  into it, and publishes the builds to the game's transmot channel.
+author: Panopticom
+branding:
+  icon: package
+  color: blue
+
+# Usage (see https://github.com/Panopticom/games-underground/blob/main/docs/ci/publish-game.yml):
+#
+#   - uses: actions/checkout@v5
+#   - uses: Panopticom/github-actions/godot-publish@<tag>
+#     with:
+#       godot-version: 4.7.2
+#       exports: |
+#         Windows:windows-x86_64:MyGame.exe
+#         Linux:linux-x86_64:MyGame.x86_64
+#       url: https://updates.example.com/my-game
+#       key: ${{ secrets.RELEASE_KEY }}
+#
+# The game's transmot.toml says what to launch and where it goes
+# (https://github.com/Panopticom/games-underground/blob/main/docs/publishing.md).
+# The runner needs transmot on its PATH: ../transmot/action.yml puts it there.
+#
+# Linux x86_64 runners: GitHub's ubuntu-* runners, or self-hosted ones (with nix, `install: nix`
+# takes Godot and .NET from nixpkgs instead of downloading them).
+
+inputs:
+  godot-version:
+    description: "Godot version, e.g. 4.7.2 (a stable release) or 4.8-beta2"
+    required: true
+  exports:
+    description: "One `<preset>:<platform>:<executable>` line per export preset in export_presets.cfg, e.g. `Windows:windows-x86_64:MyGame.exe`. Platforms: those in transmot.toml."
+    required: true
+  project:
+    description: Folder holding project.godot
+    required: false
+    default: "."
+  dotnet:
+    description: "C# project: `true`, `false`, or `auto` (C# if project.godot lists the C# feature)"
+    required: false
+    default: auto
+  dotnet-version:
+    description: ".NET SDKs for C# projects, one per line (as actions/setup-dotnet takes them), e.g. 8.0.x"
+    required: false
+    default: 8.0.x
+  test:
+    description: "Command run in the project folder before exporting, e.g. `dotnet test` (fails the run if it fails)"
+    required: false
+  version:
+    description: "Version to publish (semver). Default: the tag, without its leading v."
+    required: false
+  prerelease-branch:
+    description: "Publish pre-release versions (1.2.0-beta.1) to this branch, e.g. `beta`; releases still go to stable"
+    required: false
+  notes:
+    description: "The release's notes, plain text, shown on the game's page in the launcher. Default: the message of the annotated tag the workflow runs for (`git tag -a v1.2.0 -m ...`)."
+    required: false
+  install:
+    description: "Where Godot comes from: `download` (godotengine/godot-builds, checked against its SHA-512 sums), `nix` (nixpkgs), or `auto` (nix if the runner has it and `nixpkgs` is set)"
+    required: false
+    default: auto
+  nixpkgs:
+    description: For install nix, a nixpkgs flake reference with this Godot, e.g. github:NixOS/nixpkgs/<rev>
+    required: false
+  lfs:
+    description: "Download the repository's Git LFS files before exporting: `true`, `false`, or `auto` (if any file is tracked by LFS). Check out without `lfs: true`; this pulls them, with a cache."
+    required: false
+    default: auto
+  lfs-cache:
+    description: "Keep LFS files in the Actions cache between runs: `true`, `false`, or `auto` (on GitHub-hosted runners; self-hosted ones keep them in their workspace's .git)"
+    required: false
+    default: auto
+  cache-dir:
+    description: "Folder a self-hosted runner keeps between runs: imported assets, and links that protect Godot and the other tools from Nix's garbage collection. Default: the runner service's systemd CacheDirectory, if it has one. `none` keeps nothing."
+    required: false
+  cache-requests:
+    description: "The folder where `transmot serve` writes down what admins want cleared of cache-dir (its --cache-requests). Default: TRANSMOT_CACHE_REQUESTS, if the runner sets it."
+    required: false
+  # Passed to transmot:
+  config:
+    description: The game's transmot.toml
+    required: false
+    default: transmot.toml
+  target:
+    description: "Publish there instead of to the target in transmot.toml: a folder or s3://<bucket>/<prefix>"
+    required: false
+  branch:
+    description: Publish to this branch (e.g. beta) instead of stable, whatever the version
+    required: false
+  key:
+    description: The channel's release key (contents of release.key). Use a secret. Or set key-file.
+    required: false
+  key-file:
+    description: Path of the release key, instead of `key` (e.g. on a self-hosted runner)
+    required: false
+  url:
+    description: "The channel's public address, for the launcher-link output"
+    required: false
+
+outputs:
+  version:
+    description: The version published
+    value: ${{ steps.publish.outputs.version }}
+  launcher-link:
+    description: "A web link that opens the game in players' launchers e.g. for the Discord action (needs `url`)"
+    value: ${{ steps.publish.outputs.launcher-link }}
+
+runs:
+  using: composite
+  steps:
+    # Self-hosted runners may lack tools these steps use (NixOS's runner has no awk, grep, sed...):
+    # with nix, take them from this action's flake.
+    - shell: bash
+      env:
+        CACHE_DIR: ${{ inputs.cache-dir }}
+      run: |
+        GU_CACHE_DIR=$(bash "$GITHUB_ACTION_PATH/cache-dir.sh" "$CACHE_DIR")
+        export GU_CACHE_DIR
+        echo "GU_CACHE_DIR=$GU_CACHE_DIR" >> "$GITHUB_ENV"
+        missing=''
+        for t in awk grep sed cmp find xargs unzip file jq curl xz sha256sum zstd flock; do command -v "$t" >/dev/null || missing+=" $t"; done
+        if [ -n "$missing" ] && command -v nix >/dev/null; then
+          echo "Getting$missing from nix"
+          repo=$(cd "$GITHUB_ACTION_PATH/.." && pwd)
+          out=$(bash "$GITHUB_ACTION_PATH/nix-keep.sh" ci-tools "$(cat "$repo/flake.nix" "$repo/flake.lock")" "path:$repo#ci-tools")
+          echo "$out/bin" >> "$GITHUB_PATH"
+        fi
+
+    - id: plan
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        DOTNET: ${{ inputs.dotnet }}
+        INSTALL: ${{ inputs.install }}
+        NIXPKGS: ${{ inputs.nixpkgs }}
+        LFS: ${{ inputs.lfs }}
+        LFS_CACHE: ${{ inputs.lfs-cache }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        dotnet=$DOTNET
+        if [ "$dotnet" = auto ]; then
+          if grep -Eq '^config/features=.*"C#"' "$PROJECT/project.godot" 2>/dev/null; then dotnet=true; else dotnet=false; fi
+        fi
+        install=$INSTALL
+        if [ "$install" = auto ]; then
+          if command -v nix >/dev/null && [ -n "$NIXPKGS" ]; then install=nix; else install=download; fi
+        fi
+        # LFS files: which ones the checkout has (their pointer files' hashes name their contents,
+        # so they key the cache without needing git-lfs yet).
+        lfs=false lfs_key='' lfs_dir='' lfs_cache=false
+        if [ "$LFS" != false ]; then
+          root=$(git -C "$PROJECT" rev-parse --show-toplevel)
+          pointers=$(git -C "$root" ls-files -s -- ':(attr:filter=lfs)' | awk '{print $2, $4}')
+          if [ -n "$pointers" ] || [ "$LFS" = true ]; then
+            lfs=true
+            lfs_key=$(printf '%s\n' "$pointers" | sha256sum | cut -c1-32)
+            lfs_dir="$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)/lfs/objects"
+            echo "LFS: $(printf '%s' "$pointers" | grep -c . || true) files"
+          fi
+        fi
+        case $LFS_CACHE in
+          auto) [ "$RUNNER_ENVIRONMENT" = github-hosted ] && lfs_cache=$lfs ;;
+          true) lfs_cache=$lfs ;;
+        esac
+        {
+          echo "dotnet=$dotnet"
+          echo "install=$install"
+          echo "lfs=$lfs"
+          echo "lfs-key=$lfs_key"
+          echo "lfs-dir=$lfs_dir"
+          echo "lfs-cache=$lfs_cache"
+        } >> "$GITHUB_OUTPUT"
+
+    # Git LFS files, restored from the cache (the newest set if this exact one isn't there yet) so
+    # the pull only downloads what changed.
+    - if: steps.plan.outputs.lfs-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.plan.outputs.lfs-dir }}
+        key: gu-lfs-${{ runner.os }}-${{ steps.plan.outputs.lfs-key }}
+        restore-keys: gu-lfs-${{ runner.os }}-
+    - if: steps.plan.outputs.lfs == 'true'
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        NIXPKGS: ${{ inputs.nixpkgs }}
+      run: |
+        cd "$(git -C "$PROJECT" rev-parse --show-toplevel)"
+        # LFS's filters for this command only: the checkout didn't install them, and git-lfs may
+        # only be on PATH inside `nix shell`.
+        pull=(git -c filter.lfs.process="git-lfs filter-process" -c filter.lfs.smudge="git-lfs smudge -- %f"
+          -c filter.lfs.clean="git-lfs clean -- %f" -c filter.lfs.required=true lfs pull)
+        if git lfs version >/dev/null 2>&1; then
+          "${pull[@]}"
+        elif command -v nix >/dev/null; then
+          nix shell "${NIXPKGS:-nixpkgs}#git-lfs" -c "${pull[@]}"
+        else
+          echo "::error::this repository uses Git LFS, but git-lfs isn't installed on the runner"
+          exit 1
+        fi
+
+    - if: steps.plan.outputs.dotnet == 'true' && steps.plan.outputs.install == 'download'
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+
+    # Godot and its export templates (about 1 GB) are downloaded once per version.
+    - if: steps.plan.outputs.install == 'download'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/gu-godot
+        key: gu-godot-${{ inputs.godot-version }}-${{ steps.plan.outputs.dotnet }}-${{ runner.os }}-${{ runner.arch }}
+
+    - id: publish
+      shell: bash
+      env:
+        GU_GODOT_VERSION: ${{ inputs.godot-version }}
+        GU_EXPORTS: ${{ inputs.exports }}
+        GU_PROJECT: ${{ inputs.project }}
+        GU_DOTNET: ${{ steps.plan.outputs.dotnet }}
+        GU_DOTNET_VERSION: ${{ inputs.dotnet-version }}
+        GU_TEST: ${{ inputs.test }}
+        GU_VERSION: ${{ inputs.version }}
+        GU_PRERELEASE_BRANCH: ${{ inputs.prerelease-branch }}
+        GU_INSTALL: ${{ steps.plan.outputs.install }}
+        GU_NIXPKGS: ${{ inputs.nixpkgs }}
+        GU_CACHE_REQUESTS: ${{ inputs.cache-requests }}
+        GU_BRANCH: ${{ inputs.branch }}
+        TM_CONFIG: ${{ inputs.config }}
+        TM_TARGET: ${{ inputs.target }}
+        TM_NOTES: ${{ inputs.notes }}
+        TM_KEY: ${{ inputs.key }}
+        TM_KEY_FILE: ${{ inputs.key-file }}
+        TM_URL: ${{ inputs.url }}
+        DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        DOTNET_NOLOGO: "1"
+      run: bash "$GITHUB_ACTION_PATH/publish.sh"
